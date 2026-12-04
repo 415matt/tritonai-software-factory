@@ -7,52 +7,59 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import { runMigrations } from "./Migrations.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
+import { journalModeConfig, setFileJournalMode, type JournalMode } from "./journalMode.ts";
 import * as ServerConfig from "../config.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024;
 
-const layerSetup = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
-    yield* sql`PRAGMA busy_timeout = 5000;`;
-    yield* sql`PRAGMA foreign_keys = ON;`;
-    // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
-    const tables = yield* sql<{
-      readonly count: number;
-    }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
-    if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
-    yield* sql`PRAGMA journal_mode = WAL;`;
-    // FULL fsyncs every event commit on the main thread; NORMAL syncs only at WAL checkpoints.
-    // App crashes lose nothing; OS crashes or power loss can roll back post-checkpoint commits without corruption.
+const layerSetup = Effect.fn("setupSqlitePersistence")(function* (mode: JournalMode | "temporary") {
+  const sql = yield* SqlClient.SqlClient;
+  // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
+  yield* sql`PRAGMA busy_timeout = 5000;`;
+  yield* sql`PRAGMA foreign_keys = ON;`;
+  if (mode === "delete") {
+    yield* setFileJournalMode(mode);
+    // EXTRA also syncs the directory after the rollback journal is unlinked at commit.
+    yield* sql`PRAGMA synchronous = EXTRA;`;
+  }
+  // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
+  const tables = yield* sql<{
+    readonly count: number;
+  }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
+  if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
+  if (mode !== "delete") {
+    // A fresh WAL file must have auto_vacuum set before switching journal mode.
+    if (mode === "wal") yield* setFileJournalMode(mode);
+    // NORMAL syncs the WAL at checkpoints instead of every commit.
     yield* sql`PRAGMA synchronous = NORMAL;`;
-    // macOS fsync misses drive caches; F_FULLFSYNC flushes them at checkpoints and is ignored elsewhere.
     yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
-    // PASSIVE checkpoints retain peak WAL size until the last connection closes.
     yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
-    yield* runMigrations();
-    // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
-    // Connections cache stats; reload after deleting them.
-    const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
-    if (statTables.length > 0) {
-      yield* sql`DELETE FROM sqlite_stat1;`;
-      yield* sql`ANALYZE sqlite_schema;`;
-    }
-  }),
-);
+  }
+  yield* runMigrations();
+  // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
+  // Connections cache stats; reload after deleting them.
+  const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
+  if (statTables.length > 0) {
+    yield* sql`DELETE FROM sqlite_stat1;`;
+    yield* sql`ANALYZE sqlite_schema;`;
+  }
+}, Layer.effectDiscard);
 
-export const layerFromPath = Effect.fn("makeSqlitePersistenceLive")(function* (dbPath: string) {
+const layerWithMode = Effect.fn("makeSqlitePersistenceLive")(function* (
+  dbPath: string,
+  mode: JournalMode | "temporary",
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
 
   return Layer.provideMerge(
-    layerSetup,
+    layerSetup(mode),
     NodeSqliteClient.layer({
       filename: dbPath,
-      readerWorker: true,
+      readerWorker: mode === "wal",
       // Run checkpoint fsyncs off the event loop so slow disk flushes cannot stall clients.
-      checkpointWorker: true,
+      checkpointWorker: mode === "wal",
       spanAttributes: {
         "db.name": path.basename(dbPath),
         "service.name": "t3code-server",
@@ -61,15 +68,22 @@ export const layerFromPath = Effect.fn("makeSqlitePersistenceLive")(function* (d
   );
 }, Layer.unwrap);
 
+const modeForPath = (dbPath: string) =>
+  dbPath === ":memory:" || dbPath === "" ? Effect.succeed("temporary" as const) : journalModeConfig;
+
+export const layerFromPath = (dbPath: string) =>
+  Layer.unwrap(Effect.map(modeForPath(dbPath), (mode) => layerWithMode(dbPath, mode)));
+
 export const layerMemory = Layer.provideMerge(
-  layerSetup,
+  layerSetup("temporary"),
   NodeSqliteClient.layer({ filename: ":memory:" }),
 );
 
 export const layerConfig = Layer.unwrap(
   Effect.gen(function* () {
     const { dbPath } = yield* ServerConfig.ServerConfig;
-    yield* initializeV2Database(dbPath);
-    return layerFromPath(dbPath);
+    const mode = yield* modeForPath(dbPath);
+    if (mode !== "temporary") yield* initializeV2Database(dbPath, mode);
+    return layerWithMode(dbPath, mode);
   }),
 );

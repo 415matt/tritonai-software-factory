@@ -1,9 +1,11 @@
 import * as NodeSqlite from "node:sqlite";
 
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { setFileJournalMode, type JournalMode } from "./journalMode.ts";
 
 export class V2DatabaseImportError extends Schema.TaggedError<V2DatabaseImportError>()(
   "V2DatabaseImportError",
@@ -17,6 +19,7 @@ export class V2DatabaseImportError extends Schema.TaggedError<V2DatabaseImportEr
 /** Its copied legacy tables remain the source for lazy transcript import. */
 export const initializeV2Database = Effect.fn("initializeV2Database")(function* (
   destinationPath: string,
+  mode: JournalMode = "wal",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -38,6 +41,12 @@ export const initializeV2Database = Effect.fn("initializeV2Database")(function* 
         database.close();
       }
     });
+    if (mode === "delete") {
+      // SQLite backup can copy the source's WAL header. Convert only the private snapshot.
+      yield* setFileJournalMode(mode).pipe(
+        Effect.provide(NodeSqliteClient.layer({ filename: snapshotPath })),
+      );
+    }
     // Publish only a complete snapshot, without replacing an existing V2 database.
     yield* fs.link(snapshotPath, destinationPath).pipe(
       Effect.catchIf(

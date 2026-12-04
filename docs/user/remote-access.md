@@ -7,6 +7,38 @@ TritonAI Harness does not distribute a UCSD-managed public npm CLI. Do not use `
 installs the upstream T3 Code package. Headless servers must be provisioned through an approved
 managed process. See the [Background Service Distribution Policy](./background-service.md).
 
+## Persistent storage for a headless server
+
+The Harness server uses SQLite WAL by default. Keep that default on a local filesystem
+or a persistent block volume mounted as a local filesystem. For a volume that requires
+a rollback journal, put this setting in the environment of the server and of every
+Harness CLI process that opens the same state directory.
+
+```sh
+export T3CODE_SQLITE_JOURNAL_MODE=delete
+```
+
+With `delete`, the server runs reads and writes through one connection and uses
+SQLite's `synchronous=EXTRA` setting, which also syncs the directory after a commit
+deletes its journal. Commits can take longer. This setting applies to the Harness
+state database. Provider tools may have storage requirements of their own.
+[SQLite synchronous settings](https://sqlite.org/pragma.html#pragma_synchronous)
+
+Before changing modes on an existing database, stop its server and CLI clients and
+make a consistent backup. If moving a WAL database to a new filesystem, switch it to
+rollback mode on its original filesystem first. Start the server with the new setting.
+To check the stored mode, run the following against the actual state directory.
+
+```sh
+sqlite3 -readonly /path/to/userdata/statev2.sqlite 'PRAGMA journal_mode;'
+```
+
+Expect `delete`. To switch back on storage that supports WAL, stop the clients and
+server, set `T3CODE_SQLITE_JOURNAL_MODE=wal`, and restart. Keep one server per
+state directory. On network storage, verify that the specific mount honors SQLite's
+file locks and durable writes and test recovery across a pod replacement before relying
+on it. [SQLite on network filesystems](https://sqlite.org/useovernet.html)
+
 ## T3 Connect
 
 T3 Connect makes an environment available to your other devices without setting

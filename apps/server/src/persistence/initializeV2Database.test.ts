@@ -117,13 +117,14 @@ it.effect(
   },
 );
 
-it.effect("includes committed WAL data and does not publish a failed snapshot", () => {
+it.effect("snapshots committed WAL data in DELETE mode without changing the live source", () => {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-snapshot-"));
   const sourcePath = NodePath.join(directory, "state.sqlite");
   const destinationPath = NodePath.join(directory, "statev2.sqlite");
   return Effect.gen(function* () {
     NodeFS.writeFileSync(sourcePath, "invalid SQLite");
-    assert.isTrue((yield* Effect.result(initializeV2Database(destinationPath)))._tag === "Failure");
+    const result = yield* Effect.result(initializeV2Database(destinationPath, "delete"));
+    assert.equal(result._tag, "Failure");
     assert.isFalse(NodeFS.existsSync(destinationPath));
     NodeFS.unlinkSync(sourcePath);
     const source = new NodeSqlite.DatabaseSync(sourcePath);
@@ -131,9 +132,13 @@ it.effect("includes committed WAL data and does not publish a failed snapshot", 
       source.exec(
         "PRAGMA journal_mode=WAL; CREATE TABLE messages(text TEXT); INSERT INTO messages VALUES ('committed'); BEGIN; INSERT INTO messages VALUES ('uncommitted');",
       );
-      yield* initializeV2Database(destinationPath);
+      yield* initializeV2Database(destinationPath, "delete");
       const copy = new NodeSqlite.DatabaseSync(destinationPath, { readOnly: true });
       try {
+        assert.equal(copy.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+        assert.equal(source.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+        assert.isFalse(NodeFS.existsSync(`${destinationPath}-wal`));
+        assert.isFalse(NodeFS.existsSync(`${destinationPath}-shm`));
         assert.deepEqual(
           copy
             .prepare("SELECT text FROM messages")

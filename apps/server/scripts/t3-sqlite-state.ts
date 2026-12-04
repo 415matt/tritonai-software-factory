@@ -16,6 +16,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Argument, Command, Flag } from "effect/cli";
 
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { readJournalMode } from "../src/persistence/journalMode.ts";
 
 export const SqliteStateOperation = Schema.Literals(["query", "exec"]);
 export type SqliteStateOperation = typeof SqliteStateOperation.Type;
@@ -265,6 +266,9 @@ export const runSqliteState = Effect.fn("runSqliteState")(function* (
     yield* sql.unsafe("PRAGMA busy_timeout = 5000").unprepared;
     // This connection can checkpoint statev2.sqlite, so it needs Sqlite.ts's F_FULLFSYNC barrier.
     yield* sql.unsafe("PRAGMA checkpoint_fullfsync = ON").unprepared;
+    if (input.operation === "exec" && (yield* readJournalMode) === "delete") {
+      yield* sql`PRAGMA synchronous = EXTRA`;
+    }
 
     if (input.operation === "query") {
       const rows = yield* sql.unsafe<RawSqliteRow>(source).unprepared.pipe(

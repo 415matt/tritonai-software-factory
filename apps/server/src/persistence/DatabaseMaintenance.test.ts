@@ -1,7 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -14,6 +16,8 @@ import * as Sqlite from "./Sqlite.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
 
 it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
   "DatabaseMaintenance",
@@ -68,6 +72,39 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         assert.isFalse(yield* fs.exists(`${legacy}-wal`));
         assert.isTrue(yield* fs.exists(dbPath));
         assert.isNull((yield* maintenance.inspect(dbPath)).legacyDatabaseBytes);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("refuses compaction while an idle server owns a DELETE-mode database", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-compact-owner-" });
+        const stateDir = path.join(directory, "userdata");
+        const dbPath = path.join(stateDir, "statev2.sqlite");
+        yield* Effect.gen(function* () {
+          yield* ServerOwnership.acquireServerOwnership(path.join(stateDir, "server-runtime.json"));
+          const sql = yield* SqlClient.SqlClient;
+          assert.deepEqual(yield* sql`PRAGMA journal_mode`.values, [["delete"]]);
+          const error = yield* Effect.flip(maintenance.compact(dbPath));
+          assert.equal(error._tag, "DatabaseInUseError");
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ProcessRunner.layer,
+              Layer.succeed(HostProcess.HomeDirectory, directory),
+              Sqlite.layerFromPath(dbPath).pipe(
+                Layer.provide(
+                  ConfigProvider.layer(
+                    ConfigProvider.fromEnv({ env: { T3CODE_SQLITE_JOURNAL_MODE: "delete" } }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Effect.scoped,
+        );
       }).pipe(Effect.scoped),
     );
 

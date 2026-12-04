@@ -404,6 +404,7 @@ if (context.update?.status === "pending") {
         }
         yield* fs.writeFileString(databaseFile, original);
         if (kind !== "file") yield* fs.symlink(linkTarget, databasePath);
+        if (kind === "file") yield* fs.writeFileString(`${databasePath}-journal`, "old journal");
         const encodedDatabasePath = JSON.stringify(databasePath);
         const childSource = `
 import { realpathSync, unlinkSync, writeFileSync } from "node:fs";
@@ -412,6 +413,7 @@ if (context.update?.status === "pending") {
   writeFileSync(context.update.dbPath, "database after migration");
   writeFileSync(context.update.dbPath + "-wal", "trial wal");
   writeFileSync(context.update.dbPath + "-shm", "trial shm");
+  writeFileSync(context.update.dbPath + "-journal", "trial journal");
   ${kind === "dangling symlink" ? "unlinkSync(realpathSync(context.update.dbPath));" : ""}
   process.exit(1);
 } else if (context.update === undefined) {
@@ -455,6 +457,11 @@ if (context.update?.status === "pending") {
         assert.isFalse(yield* fs.exists(path.join(root, "original.sqlite")));
         assert.isFalse(yield* fs.exists(`${databasePath}-wal`));
         assert.isFalse(yield* fs.exists(`${databasePath}-shm`));
+        if (kind === "file") {
+          assert.equal(yield* fs.readFileString(`${databasePath}-journal`), "old journal");
+        } else {
+          assert.isFalse(yield* fs.exists(`${databasePath}-journal`));
+        }
         const updateId = state.update?.id;
         assert.isDefined(updateId);
         assert.isFalse(yield* fs.exists(path.join(root, "runtime", "db-backup", updateId)));

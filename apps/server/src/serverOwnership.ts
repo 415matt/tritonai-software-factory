@@ -180,14 +180,10 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
  * data and must never be unlinked: the OS releases it when the process exits,
  * even on SIGKILL, so a crashed owner never blocks the next start.
  */
-export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(function* (
-  statePath: string,
+export const lockStateDirectory = Effect.fn("lockStateDirectory")(function* <R = never>(
+  stateDir: string,
+  beforeUnlock: Effect.Effect<void, never, R> = Effect.void,
 ) {
-  const stateDir = NodePath.dirname(statePath);
-  const crypto = yield* Crypto.Crypto;
-  const ownerId = yield* crypto
-    .randomUUIDv4()
-    .pipe(Effect.mapError((cause) => new ServerOwnershipError({ stateDir, cause })));
   yield* Effect.acquireRelease(
     Effect.try({
       try: () => {
@@ -206,18 +202,29 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
           ? new ServerAlreadyRunningError({ stateDir })
           : new ServerOwnershipError({ stateDir, cause }),
     }),
-    (db) =>
-      readPersistedServerRuntimeState(statePath).pipe(
-        Effect.flatMap((state) =>
-          Option.isSome(state) && state.value.ownerId === ownerId
-            ? clearPersistedServerRuntimeState(statePath)
-            : Effect.void,
-        ),
-        Effect.ignore({ log: true }),
-        Effect.ensuring(Effect.sync(() => db.close())),
-      ),
+    (db) => beforeUnlock.pipe(Effect.ensuring(Effect.sync(() => db.close()))),
   );
+});
 
+export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(function* (
+  statePath: string,
+) {
+  const stateDir = NodePath.dirname(statePath);
+  const crypto = yield* Crypto.Crypto;
+  const ownerId = yield* crypto
+    .randomUUIDv4()
+    .pipe(Effect.mapError((cause) => new ServerOwnershipError({ stateDir, cause })));
+  yield* lockStateDirectory(
+    stateDir,
+    readPersistedServerRuntimeState(statePath).pipe(
+      Effect.flatMap((state) =>
+        Option.isSome(state) && state.value.ownerId === ownerId
+          ? clearPersistedServerRuntimeState(statePath)
+          : Effect.void,
+      ),
+      Effect.ignore({ log: true }),
+    ),
+  );
   const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
     Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),
   );

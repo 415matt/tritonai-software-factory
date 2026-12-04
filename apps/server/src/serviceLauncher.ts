@@ -64,7 +64,7 @@ const runtimeSpawnArguments = (paths: ReturnType<typeof runtimePaths>) => ({
   args: ["serve"],
 });
 
-const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
+const DB_FILE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
 const RESTORE_MARKER = ".restore-pending";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>

@@ -12,6 +12,8 @@ import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
+import { lockStateDirectory } from "../serverOwnership.ts";
+import { readJournalMode } from "./journalMode.ts";
 
 export class DatabaseMissingError extends Schema.TaggedError<DatabaseMissingError>()(
   "DatabaseMissingError",
@@ -177,6 +179,17 @@ const make = Effect.gen(function* () {
       const beforeBytes = Number((yield* fs.stat(databasePath)).size);
       const result = yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        const wal = (yield* readJournalMode) === "wal";
+        if (!wal) {
+          // An idle rollback-mode connection holds no database lock. Exclude the live server too.
+          yield* lockStateDirectory(path.dirname(databasePath)).pipe(
+            Effect.catchTags({
+              ServerAlreadyRunningError: (cause) =>
+                Effect.fail(new DatabaseInUseError({ path: databasePath, cause })),
+            }),
+          );
+          yield* sql`PRAGMA synchronous = EXTRA`;
+        }
         yield* lockExclusively(databasePath);
         const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
         if (!(yield* maintenance.verify).valid) {
@@ -190,7 +203,7 @@ const make = Effect.gen(function* () {
         yield* sql`PRAGMA auto_vacuum = INCREMENTAL`;
         yield* sql`VACUUM`;
         yield* rebuildMessageSearch(sql);
-        yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+        if (wal) yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
         return summary;
       }).pipe(
         Effect.provide(
@@ -199,6 +212,7 @@ const make = Effect.gen(function* () {
             Layer.provideMerge(NodeSqliteClient.layer({ filename: databasePath })),
           ),
         ),
+        Effect.scoped,
       );
       const afterBytes = Number((yield* fs.stat(databasePath)).size);
       return {
@@ -223,7 +237,7 @@ const make = Effect.gen(function* () {
       // Older servers may use this file; hold its lock and delete the database before WAL to preserve commits on failure.
       yield* Effect.gen(function* () {
         yield* lockExclusively(legacy);
-        for (const suffix of ["", "-wal", "-shm"]) {
+        for (const suffix of ["", "-wal", "-shm", "-journal"]) {
           yield* fs.remove(legacy + suffix, { force: true });
         }
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: legacy })));
